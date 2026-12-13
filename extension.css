@@ -1,0 +1,24 @@
+/* Intentionally sets NO color or idle opacity so Roam's native Blueprint
+   classes and any user theme (Light, Dark, Paper, Roam Studio, custom roam/css)
+   style the button identically to × and 📌. */
+
+.roam-sidebar-swap-btn {
+  margin-right: 2px;
+}
+
+/* Blueprint's `swap-horizontal` glyph fills more of its 16x16 em-box than `cross`
+   and `pin`; proportional scaling keeps its optical size balanced across all themes. */
+.roam-sidebar-swap-btn::before,
+.roam-sidebar-swap-btn .bp3-icon > svg {
+  transform: scale(0.82);
+}
+
+.roam-sidebar-swap-btn.is-swapping {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.roam-sidebar-swap-btn svg {
+  display: block;
+  pointer-events: none;
+}

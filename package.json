@@ -1,0 +1,16 @@
+{
+  "name": "roam-sidebar-swap",
+  "version": "0.1.0",
+  "description": "Add a one-click swap button (⇄) to every Roam Research right sidebar window header to swap it with the main window.",
+  "type": "module",
+  "author": "Windlee",
+  "scripts": {
+    "build": "node bin/build.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Windlee-Lin/roam-sidebar-swap.git"
+  }
+}
