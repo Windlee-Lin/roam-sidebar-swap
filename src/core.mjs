@@ -4,6 +4,7 @@
  */
 
 export const SUPPORTED_SWAP_TYPES = new Set(["outline", "block", "mentions", "graph"]);
+export const DEDUPLICABLE_TYPES = new Set(["outline", "block"]);
 
 /**
  * Extract the target page/block UID from a Roam rightSidebar window descriptor.
@@ -93,15 +94,31 @@ function normalizeText(str) {
 }
 
 /**
+ * Look up a normalized page/block title with optional Map caching so repeated syncs
+ * do not repeatedly invoke `roamAlphaAPI.data.pull` for the same UIDs.
+ */
+function getNormalizedTitle(api, uid, titleCache) {
+  if (!uid) return "";
+  if (titleCache && titleCache.has(uid)) {
+    return titleCache.get(uid);
+  }
+  const title = normalizeText(getEntityTitleOrString(api, uid));
+  if (titleCache) {
+    titleCache.set(uid, title);
+  }
+  return title;
+}
+
+/**
  * Match a specific `.rm-sidebar-window` DOM element to its exact descriptor
  * returned by `roamAlphaAPI.ui.rightSidebar.getWindows()`.
  *
  * Uses a 3-tier strategy (highest precision first):
  * 1. Exact `window-id` match via `[data-window-id]` or Roam's `block-input-<window-id>-<uid>` IDs.
- * 2. Unique header title match (handles collapsed windows that have no rendered block inputs).
+ * 2. Unique exact header title match (handles collapsed windows that have no rendered block inputs).
  * 3. DOM index matched against windows sorted by `pinned-to-top?` desc, `order` asc.
  */
-export function matchWindowForElement(winEl, allWinEls, windows, api) {
+export function matchWindowForElement(winEl, allWinEls, windows, api, { titleCache } = {}) {
   if (!winEl || !Array.isArray(windows) || windows.length === 0) return null;
 
   // Strategy 1A: Direct data-window-id attribute (if present on node or descendant)
@@ -125,7 +142,7 @@ export function matchWindowForElement(winEl, allWinEls, windows, api) {
     if (byWindowId) return byWindowId;
   }
 
-  // Strategy 2: Header text match against page title / block string (useful for collapsed cards)
+  // Strategy 2: Exact header title match (no substring matching, avoiding e.g. "Search: roam" matching "Roam")
   const headerEl =
     winEl.querySelector?.(":scope > .window-headers") ||
     winEl.querySelector?.(".window-headers");
@@ -138,9 +155,9 @@ export function matchWindowForElement(winEl, allWinEls, windows, api) {
     const titleMatches = windows.filter((w) => {
       const uid = getWindowUid(w);
       if (!uid) return false;
-      const candidateTitle = normalizeText(getEntityTitleOrString(api, uid));
+      const candidateTitle = getNormalizedTitle(api, uid, titleCache);
       if (!candidateTitle) return false;
-      return candidateTitle === headerText || headerText.includes(candidateTitle);
+      return candidateTitle === headerText;
     });
     if (titleMatches.length === 1) {
       return titleMatches[0];
@@ -212,10 +229,15 @@ export async function performSwap(api, targetWin, options = {}) {
   // 1. Inspect current main window before making any mutations
   const currentMainUid = await mainWindow.getOpenPageOrBlockUid();
 
-  // Case A: Main window is already displaying this exact note -> just close duplicate sidebar card
+  // Case A: Main window is already displaying this exact UID
   if (currentMainUid && currentMainUid === targetUid) {
-    await callWindowMethod(rightSidebar, "removeWindow", targetWin);
-    return { status: "deduplicated", targetUid };
+    // Only deduplicate outline/block windows (which mirror the main view).
+    // Leave Mentions and Graph cards for the current page in place.
+    if (DEDUPLICABLE_TYPES.has(targetWin.type)) {
+      await callWindowMethod(rightSidebar, "removeWindow", targetWin);
+      return { status: "deduplicated", targetUid };
+    }
+    return { status: "ignored", reason: "same-page-non-outline", targetUid };
   }
 
   // 2. Determine what (if anything) should take the sidebar slot

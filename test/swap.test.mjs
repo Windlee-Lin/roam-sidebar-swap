@@ -16,12 +16,15 @@ function createMockRoamApi({
   failBlockUidOnRemoveFor = new Set(),
 } = {}) {
   const calls = [];
+  let pullCount = 0;
   let currentWindows = windows.map((w) => ({ ...w }));
 
   const api = {
     calls,
+    getPullCount: () => pullCount,
     data: {
       pull(_pattern, [_attr, uid]) {
+        pullCount += 1;
         return entities[uid] || null;
       },
     },
@@ -163,6 +166,101 @@ describe("matchWindowForElement", () => {
     const matched = matchWindowForElement(el1, [el0, el1], [win1, win0], null);
     assert.equal(matched, win1);
   });
+
+  it("does NOT substring-match 'Search: roam' to page titled 'Roam' and falls back to position", () => {
+    const winRoam = { "window-id": "w-roam", type: "outline", "page-uid": "p-roam", order: 0 };
+    const winSearch = {
+      "window-id": "w-search",
+      type: "search-query",
+      "search-query-str": "roam",
+      order: 1,
+    };
+    const api = createMockRoamApi({
+      entities: { "p-roam": { ":node/title": "Roam" } },
+    });
+    const elRoam = {
+      getAttribute: () => null,
+      querySelector: (sel) => {
+        if (sel === ":scope > .window-headers" || sel === ".window-headers") {
+          return { textContent: "Roam", querySelector: () => ({ textContent: "Roam" }) };
+        }
+        return null;
+      },
+    };
+    const elSearch = {
+      getAttribute: () => null,
+      querySelector: (sel) => {
+        if (sel === ":scope > .window-headers" || sel === ".window-headers") {
+          return { textContent: "Search: roam", querySelector: () => null };
+        }
+        return null;
+      },
+    };
+
+    assert.equal(matchWindowForElement(elRoam, [elRoam, elSearch], [winRoam, winSearch], api), winRoam);
+    assert.equal(matchWindowForElement(elSearch, [elRoam, elSearch], [winRoam, winSearch], api), winSearch);
+  });
+
+  it("does NOT substring-match a short title like 'AI' against 'Daily AI Notes'", () => {
+    const winShort = { "window-id": "w-ai", type: "outline", "page-uid": "p-ai", order: 0 };
+    const winLong = { "window-id": "w-notes", type: "outline", "page-uid": "p-notes", order: 1 };
+    const api = createMockRoamApi({
+      entities: {
+        "p-ai": { ":node/title": "AI" },
+        "p-notes": { ":node/title": "" }, // simulate unindexed/empty entity forcing fallback
+      },
+    });
+    const elShort = {
+      getAttribute: () => null,
+      querySelector: (sel) =>
+        sel === ":scope > .window-headers" || sel === ".window-headers"
+          ? { textContent: "AI", querySelector: () => ({ textContent: "AI" }) }
+          : null,
+    };
+    const elLong = {
+      getAttribute: () => null,
+      querySelector: (sel) =>
+        sel === ":scope > .window-headers" || sel === ".window-headers"
+          ? { textContent: "Daily AI Notes", querySelector: () => ({ textContent: "Daily AI Notes" }) }
+          : null,
+    };
+
+    const matched = matchWindowForElement(elLong, [elShort, elLong], [winShort, winLong], api);
+    assert.equal(matched, winLong);
+  });
+
+  it("caches entity title pulls across cards so 10 collapsed cards pull at most 10 times, not 100", () => {
+    const windows = [];
+    const entities = {};
+    const els = [];
+    for (let i = 0; i < 10; i++) {
+      const uid = `p-${i}`;
+      const title = `Collapsed Page ${i}`;
+      windows.push({ "window-id": `w-${i}`, type: "outline", "page-uid": uid, order: i });
+      entities[uid] = { ":node/title": title };
+      els.push({
+        getAttribute: () => null,
+        querySelector: (sel) =>
+          sel === ":scope > .window-headers" || sel === ".window-headers"
+            ? { textContent: title, querySelector: () => ({ textContent: title }) }
+            : null,
+      });
+    }
+    const api = createMockRoamApi({ entities });
+    const titleCache = new Map();
+
+    // First full pass across all 10 collapsed cards
+    for (let i = 0; i < 10; i++) {
+      assert.equal(matchWindowForElement(els[i], els, windows, api, { titleCache }), windows[i]);
+    }
+    assert.equal(api.getPullCount(), 10);
+
+    // Second full pass reuses cache -> 0 additional pulls
+    for (let i = 0; i < 10; i++) {
+      assert.equal(matchWindowForElement(els[i], els, windows, api, { titleCache }), windows[i]);
+    }
+    assert.equal(api.getPullCount(), 10);
+  });
 });
 
 describe("performSwap", () => {
@@ -289,20 +387,85 @@ describe("performSwap", () => {
     );
   });
 
-  it("deduplicates when sidebar card is already open in main window", async () => {
-    const targetWin = { type: "outline", "page-uid": "same-page", order: 0, "window-id": "w1" };
-    const api = createMockRoamApi({
+  it("deduplicates when an outline or block sidebar card is already open in main window", async () => {
+    const targetOutline = { type: "outline", "page-uid": "same-page", order: 0, "window-id": "w1" };
+    const api1 = createMockRoamApi({
       mainUid: "same-page",
-      windows: [targetWin],
+      windows: [targetOutline],
       entities: { "same-page": { ":node/title": "Same" } },
     });
 
-    const res = await performSwap(api, targetWin);
-    assert.equal(res.status, "deduplicated");
+    const res1 = await performSwap(api1, targetOutline);
+    assert.equal(res1.status, "deduplicated");
     assert.deepEqual(
-      api.calls.map(([name]) => name),
+      api1.calls.map(([name]) => name),
       ["rightSidebar.removeWindow"]
     );
+
+    const targetBlock = { type: "block", "block-uid": "same-blk", order: 0, "window-id": "w2" };
+    const api2 = createMockRoamApi({
+      mainUid: "same-blk",
+      windows: [targetBlock],
+      entities: { "same-blk": { ":block/string": "Same block" } },
+    });
+
+    const res2 = await performSwap(api2, targetBlock);
+    assert.equal(res2.status, "deduplicated");
+    assert.deepEqual(
+      api2.calls.map(([name]) => name),
+      ["rightSidebar.removeWindow"]
+    );
+  });
+
+  it("leaves a Mentions card for the current main page in place instead of closing it", async () => {
+    const targetWin = { type: "mentions", "mentions-uid": "same-page", order: 0, "window-id": "wm" };
+    const api = createMockRoamApi({
+      mainUid: "same-page",
+      windows: [targetWin],
+      entities: { "same-page": { ":node/title": "Current Page" } },
+    });
+
+    const res = await performSwap(api, targetWin);
+    assert.equal(res.status, "ignored");
+    assert.equal(res.reason, "same-page-non-outline");
+    assert.deepEqual(api.calls, []);
+    assert.equal(api.ui.rightSidebar.getWindows().length, 1);
+  });
+
+  it("leaves a Graph card for the current main page in place instead of closing it", async () => {
+    const targetWin = { type: "graph", "page-uid": "same-page", order: 0, "window-id": "wg" };
+    const api = createMockRoamApi({
+      mainUid: "same-page",
+      windows: [targetWin],
+      entities: { "same-page": { ":node/title": "Current Page" } },
+    });
+
+    const res = await performSwap(api, targetWin);
+    assert.equal(res.status, "ignored");
+    assert.equal(res.reason, "same-page-non-outline");
+    assert.deepEqual(api.calls, []);
+    assert.equal(api.ui.rightSidebar.getWindows().length, 1);
+  });
+
+  it("still swaps a Graph card when it points to a different page than the main window", async () => {
+    const targetWin = { type: "graph", "page-uid": "other-page", order: 0, "window-id": "wg" };
+    const api = createMockRoamApi({
+      mainUid: "main-page",
+      windows: [targetWin],
+      entities: {
+        "main-page": { ":node/title": "Main Page" },
+        "other-page": { ":node/title": "Other Page" },
+      },
+    });
+
+    const res = await performSwap(api, targetWin);
+    assert.equal(res.status, "swapped");
+    assert.equal(res.targetUid, "other-page");
+    assert.equal(res.outgoingUid, "main-page");
+    assert.deepEqual(api.calls[api.calls.length - 1], [
+      "mainWindow.openPage",
+      { page: { uid: "other-page" } },
+    ]);
   });
 
   it("falls back to original UID key if removeWindow rejects block-uid", async () => {

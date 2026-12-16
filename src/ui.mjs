@@ -1,4 +1,5 @@
 import {
+  getWindowUid,
   isSwappableWindow,
   matchWindowForElement,
   performSwap,
@@ -23,6 +24,7 @@ let observedSidebarEl = null;
 let rafId = null;
 let isSwapping = false;
 let extApiRef = null;
+const titleCache = new Map();
 
 function getBoolSetting(key, defaultValue) {
   const val = extApiRef?.settings?.get?.(key);
@@ -103,7 +105,10 @@ function createSwapButton(winEl) {
 
     const allWinEls = getSidebarWindowElements();
     const windows = api.ui.rightSidebar.getWindows() || [];
-    const targetWin = matchWindowForElement(winEl, allWinEls, windows, api);
+    // Use a fresh per-click Map so renamed pages resolve accurately while still pulling each UID at most once
+    const targetWin = matchWindowForElement(winEl, allWinEls, windows, api, {
+      titleCache: new Map(),
+    });
 
     if (!isSwappableWindow(targetWin)) {
       console.warn("[roam-sidebar-swap] Could not resolve swappable sidebar window", {
@@ -133,24 +138,47 @@ function createSwapButton(winEl) {
   return btn;
 }
 
+function pruneTitleCache(windows) {
+  if (titleCache.size === 0) return;
+  const activeUids = new Set();
+  for (const w of windows) {
+    const uid = getWindowUid(w);
+    if (uid) activeUids.add(uid);
+  }
+  for (const uid of titleCache.keys()) {
+    if (!activeUids.has(uid)) {
+      titleCache.delete(uid);
+    }
+  }
+}
+
 function syncSidebarButtons() {
   const api = window.roamAlphaAPI;
   const winEls = getSidebarWindowElements();
-  if (winEls.length === 0) return;
+  if (winEls.length === 0) {
+    titleCache.clear();
+    return;
+  }
 
   const windows = api?.ui?.rightSidebar?.getWindows?.() || [];
+  pruneTitleCache(windows);
+
+  // Fast path: when every open sidebar window is swappable (the common case),
+  // we don't need to match cards or run any Datomic pulls during sync.
+  const hasUnswappable = windows.some((w) => !isSwappableWindow(w));
 
   for (const winEl of winEls) {
     const anchor = findHeaderAnchor(winEl);
     if (!anchor || !anchor.container) continue;
 
-    const matchedWin = matchWindowForElement(winEl, winEls, windows, api);
     const existingBtn = anchor.container.querySelector(`:scope > .${BTN_CLASS}`);
 
-    // Hide button for non-swappable windows like `search-query`
-    if (matchedWin && !isSwappableWindow(matchedWin)) {
-      if (existingBtn) existingBtn.remove();
-      continue;
+    if (hasUnswappable) {
+      const matchedWin = matchWindowForElement(winEl, winEls, windows, api, { titleCache });
+      if (matchedWin && !isSwappableWindow(matchedWin)) {
+        if (existingBtn) existingBtn.remove();
+        continue;
+      }
     }
 
     if (existingBtn) continue;
@@ -178,7 +206,56 @@ function syncSidebarButtons() {
   }
 }
 
+function isRelevantSidebarMutation(mutations) {
+  for (const m of mutations) {
+    if (m.type !== "childList") continue;
+
+    // Ignore our own button insertion so injecting buttons never schedules a redundant sync
+    if (
+      (!m.removedNodes || m.removedNodes.length === 0) &&
+      m.addedNodes?.length === 1 &&
+      m.addedNodes[0]?.classList?.contains?.(BTN_CLASS)
+    ) {
+      continue;
+    }
+
+    const target = m.target;
+    if (
+      target === observedSidebarEl ||
+      target?.classList?.contains?.("rm-sidebar-window") ||
+      target?.closest?.(".window-headers")
+    ) {
+      return true;
+    }
+
+    const changedNodes = [...(m.addedNodes || []), ...(m.removedNodes || [])];
+    for (const node of changedNodes) {
+      if (node?.nodeType !== 1) continue;
+      if (
+        node.classList?.contains?.("rm-sidebar-window") ||
+        node.classList?.contains?.("window-headers") ||
+        node.classList?.contains?.(BTN_CLASS) ||
+        node.querySelector?.(
+          `.rm-sidebar-window, .window-headers, .${BTN_CLASS}, .bp3-icon-cross, .bp3-icon-pin`
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function attachSidebarObserverIfNeeded() {
+  // O(1) fast path: preferred sidebar content container is already mounted and observed
+  if (
+    observedSidebarEl &&
+    observedSidebarEl.id === "roam-right-sidebar-content" &&
+    observedSidebarEl.isConnected
+  ) {
+    return;
+  }
+
   const sidebarRoot = getSidebarRoot();
   if (sidebarRoot === observedSidebarEl) return;
 
@@ -189,11 +266,15 @@ function attachSidebarObserverIfNeeded() {
   observedSidebarEl = sidebarRoot;
 
   if (sidebarRoot) {
-    sidebarObserver = new MutationObserver(() => {
-      scheduleSync();
+    sidebarObserver = new MutationObserver((mutations) => {
+      if (isRelevantSidebarMutation(mutations)) {
+        scheduleSync();
+      }
     });
     sidebarObserver.observe(sidebarRoot, { childList: true, subtree: true });
     scheduleSync();
+  } else {
+    titleCache.clear();
   }
 }
 
@@ -284,11 +365,11 @@ function onload({ extensionAPI }) {
     callback: () => swapFocusedOrTopSidebarWindow({ moveOnly: true }),
   });
 
-  // Observe right sidebar mounting/unmounting and internal re-renders
+  // Body observer ONLY detects the right sidebar mounting/unmounting;
+  // card-level updates are handled exclusively by `sidebarObserver`.
   attachSidebarObserverIfNeeded();
   rootObserver = new MutationObserver(() => {
     attachSidebarObserverIfNeeded();
-    if (observedSidebarEl) scheduleSync();
   });
   rootObserver.observe(document.body, { childList: true, subtree: true });
 
@@ -311,6 +392,7 @@ function onunload() {
   observedSidebarEl = null;
   extApiRef = null;
   isSwapping = false;
+  titleCache.clear();
 
   document.querySelectorAll(`.${BTN_CLASS}`).forEach((el) => el.remove());
 }
